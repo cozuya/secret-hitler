@@ -15,11 +15,18 @@ export default class Moderation extends React.Component {
     gameList: [],
     actionTextValue: "",
     log: [],
+    latestModActions: [],
     playerListState: 0,
     broadcastText: "",
     playerInputText: "",
     resetServerCount: 0,
     logCount: 1,
+    modLogPage: 0,
+    modLogCursors: [null],
+    modLogNextCursor: null,
+    modLogHasMore: false,
+    modLogLoading: true,
+    modLogError: "",
     modLogToday: false,
     nonSeasonalSetStats: false,
     logSort: {
@@ -51,23 +58,6 @@ export default class Moderation extends React.Component {
         lagMeterStatus: `Average lag: ${data} ms`,
       });
     });
-
-    socket.on("modInfo", (info) => {
-      this.setState({
-        userList: info.userList,
-        gameList: info.gameList,
-        log: info.modReports,
-        showActions: info.showActions || false,
-      });
-
-      $(this.toggleIpbans).checkbox(info.ipbansNotEnforced.status ? "set checked" : "set unchecked");
-      $(this.toggleGameCreation).checkbox(info.gameCreationDisabled.status ? "set checked" : "set unchecked");
-      $(this.toggleAccountCreation).checkbox(info.accountCreationDisabled.status ? "set checked" : "set unchecked");
-      $(this.toggleLimitNewPlayers).checkbox(info.limitNewPlayers.status ? "set checked" : "set unchecked");
-      $(this.toggleBypassVPNCheck).checkbox(info.bypassVPNCheck.status ? "set checked" : "set unchecked");
-    });
-
-    socket.emit("getModInfo", 1);
 
     $(this.toggleAccountCreation).checkbox({
       onChecked() {
@@ -207,12 +197,14 @@ export default class Moderation extends React.Component {
         });
       },
     });
+
+    this.refreshModInfo();
   }
 
   componentWillUnmount() {
     const { socket } = this.props;
 
-    socket.off("modInfo");
+    this.cancelModLogRequest();
     socket.off("lagTestResults");
   }
 
@@ -261,12 +253,12 @@ export default class Moderation extends React.Component {
     const radioChange = (userName) => {
       this.setState({ selectedUser: userName });
     };
-    const { userList, userSort } = this.state;
+    const { userList, userSort, latestModActions } = this.state;
     const ips = userList.map((user) => user.ip);
-    const bannedips = this.state.log
+    const bannedips = latestModActions
       .filter((log) => log.actionTaken === "ban" || log.actionTaken === "timeOut")
       .map((log) => log.ip);
-    const timednames = this.state.log.filter((log) => log.actionTaken === "timeOut2").map((log) => log.userActedOn);
+    const timednames = latestModActions.filter((log) => log.actionTaken === "timeOut2").map((log) => log.userActedOn);
     const splitIP = (ip) => {
       if (!ip) return ["", ""];
       let idx = ip.lastIndexOf(".");
@@ -1255,8 +1247,74 @@ export default class Moderation extends React.Component {
     );
   }
 
+  cancelModLogRequest = () => {
+    clearTimeout(this.modLogTimer);
+    this.modLogRequestId = (this.modLogRequestId || 0) + 1;
+    this.modLogPending = false;
+  };
+
+  requestModerationData = (event, payload, onSuccess) => {
+    // Instance guard closes the interval before React commits the loading state.
+    if (this.modLogPending) return;
+    this.modLogPending = true;
+    const id = (this.modLogRequestId || 0) + 1;
+    this.modLogRequestId = id;
+    this.setState({ modLogLoading: true, modLogError: "" });
+    const finish = (result) => {
+      if (this.modLogRequestId !== id) return;
+      this.cancelModLogRequest();
+      if (!result?.success) {
+        this.setState({
+          modLogLoading: false,
+          modLogError: result?.error || "Unable to load the log. Please try again.",
+        });
+        return;
+      }
+      onSuccess(result);
+    };
+    this.modLogTimer = setTimeout(() => finish({ error: "The log request timed out. Please try again." }), 10000);
+    this.props.socket.emit(event, payload, finish);
+  };
+
+  refreshModInfo = () => {
+    this.requestModerationData("getModInfo", 1, ({ info }) => {
+      this.setState({
+        userList: info.userList,
+        gameList: info.gameList,
+        log: info.modReports,
+        latestModActions: info.modReports,
+        modLogPage: 0,
+        modLogCursors: [null],
+        modLogNextCursor: info.modLogNextCursor || null,
+        modLogHasMore: Boolean(info.modLogHasMore),
+        modLogLoading: false,
+        showActions: info.showActions || false,
+      });
+
+      $(this.toggleIpbans).checkbox(info.ipbansNotEnforced.status ? "set checked" : "set unchecked");
+      $(this.toggleGameCreation).checkbox(info.gameCreationDisabled.status ? "set checked" : "set unchecked");
+      $(this.toggleAccountCreation).checkbox(info.accountCreationDisabled.status ? "set checked" : "set unchecked");
+      $(this.toggleLimitNewPlayers).checkbox(info.limitNewPlayers.status ? "set checked" : "set unchecked");
+      $(this.toggleBypassVPNCheck).checkbox(info.bypassVPNCheck.status ? "set checked" : "set unchecked");
+    });
+  };
+
+  requestModLog = (before = null, page = 0) => {
+    this.requestModerationData("getModActions", { before }, (result) => {
+      this.setState((state) => ({
+        log: result.actions,
+        latestModActions: page === 0 ? result.actions : state.latestModActions,
+        modLogPage: page,
+        modLogCursors: [...state.modLogCursors.slice(0, page), before],
+        modLogNextCursor: result.nextCursor,
+        modLogHasMore: result.hasMore,
+        modLogLoading: false,
+      }));
+    });
+  };
+
   renderModLog() {
-    const { logSort, logCount } = this.state;
+    const { logSort } = this.state;
     const clickSort = (type) => {
       this.setState({
         logSort: {
@@ -1265,18 +1323,6 @@ export default class Moderation extends React.Component {
             this.state.logSort.direction === "descending" && type === logSort.type ? "ascending" : "descending",
         },
       });
-    };
-    const modRetrieveClick = (e) => {
-      e.preventDefault();
-
-      this.setState(
-        {
-          logCount: this.state.logCount + 1,
-        },
-        () => {
-          this.props.socket.emit("getModInfo", logCount);
-        }
-      );
     };
 
     const elem = document.getElementById("playernameelem");
@@ -1457,18 +1503,37 @@ export default class Moderation extends React.Component {
                   </td>
                   <td style={{ whiteSpace: "nowrap" }}>{report.ip}</td>
                   <td style={{ Width: "200px", minWidth: "200px" }}>
-                    {report.modNotes.split("\n").map((v, index) => (
-                      <p key={index} style={{ margin: "0px" }}>
-                        {v}
-                      </p>
-                    ))}
+                    {String(report.modNotes ?? "")
+                      .split("\n")
+                      .map((v, index) => (
+                        <p key={index} style={{ margin: "0px" }}>
+                          {v}
+                        </p>
+                      ))}
                   </td>
                 </tr>
               ))}
           </tbody>
         </table>
-        <button className="ui primary button" onClick={modRetrieveClick}>
-          Get 500 more mod actions
+        {this.state.modLogError && <p role="alert">{this.state.modLogError}</p>}
+        <p>
+          Page {this.state.modLogPage + 1} — up to 500 actions per page. Sorting and name filters apply to this page.
+        </p>
+        <button
+          className="ui button"
+          disabled={this.state.modLogLoading || this.state.modLogPage === 0}
+          onClick={() =>
+            this.requestModLog(this.state.modLogCursors[this.state.modLogPage - 1], this.state.modLogPage - 1)
+          }
+        >
+          Newer 500 actions
+        </button>
+        <button
+          className="ui primary button"
+          disabled={this.state.modLogLoading || !this.state.modLogHasMore || this.state.modLogPage >= 999}
+          onClick={() => this.requestModLog(this.state.modLogNextCursor, this.state.modLogPage + 1)}
+        >
+          {this.state.modLogLoading ? "Loading actions…" : "Get 500 older mod actions"}
         </button>
       </div>
     );
@@ -1558,7 +1623,7 @@ export default class Moderation extends React.Component {
         >
           Show/Hide Game Icons
         </span>
-        <span className="refreshModlog" onClick={() => this.props.socket.emit("getModInfo", 1)}>
+        <span className="refreshModlog" onClick={this.refreshModInfo}>
           Refresh
           <i className="icon repeat" id="modlogRefresh" />
         </span>
@@ -1755,7 +1820,7 @@ export default class Moderation extends React.Component {
                   });
 
                   if (!this.state.filterValue) {
-                    this.props.socket.emit("getModInfo", 1);
+                    this.refreshModInfo();
                   } else {
                     this.props.socket.emit("updateModAction", {
                       modName: this.props.userInfo.userName,
@@ -1790,7 +1855,7 @@ export default class Moderation extends React.Component {
                         filterModalVisibility: false,
                         filterValue: "",
                       });
-                      this.props.socket.emit("getModInfo", 1);
+                      this.refreshModInfo();
                     }}
                   >
                     Clear filter

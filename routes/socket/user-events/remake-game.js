@@ -87,6 +87,8 @@ module.exports.handleUpdatedRemakeGame = (passport, game, data, socket) => {
     const _game = Object.assign({}, game);
     delete _game.private;
     const newGame = _.cloneDeep(_game);
+    // The old room may be collected during the countdown; its teardown guard belongs only to that UID.
+    delete newGame.isBeingTornDown;
     // A remake continues this cohort; it must not become a second intake room or inherit empty-lobby survival.
     if (isNewPlayerLobby(newGame)) delete newGame.general.systemLobby;
     const remakePlayerNames = remakeData.filter((player) => player.isRemaking).map((player) => player.userName);

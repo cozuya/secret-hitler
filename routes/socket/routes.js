@@ -63,6 +63,8 @@ const {
 const { saveAndDeleteGame } = require("./game/end-game");
 const { games, emoteList, cloneSettingsFromRedis, modDMs, getStaffList } = require("./models");
 const Account = require("../../models/account");
+const { sendModActionPage } = require("./mod-action-pages");
+const { cancelGameRoomSwitch } = require("./game-room");
 const { TOU_CHANGES } = require("../../src/frontend-scripts/node-constants.js");
 const version = require("../../version");
 const https = require("https");
@@ -489,6 +491,7 @@ module.exports.socketRoutes = () => {
                   "Content-Length": Buffer.byteLength(feedback),
                 },
               });
+              req.on("error", (err) => console.log(err, "err sending Discord feedback"));
               req.end(feedback);
               socket.emit("feedbackResponse", { status: "success", message: "Thank you for submitting feedback!" });
             } catch (e) {
@@ -653,8 +656,10 @@ module.exports.socketRoutes = () => {
       socket.on("leaveGame", (data) => {
         const game = findGame(data);
 
-        if (game && game.general && io.sockets.adapter.rooms[game.general.uid] && socket) {
-          socket.leave(game.general.uid);
+        if (game?.general) {
+          const { uid } = game.general;
+          cancelGameRoomSwitch(socket, uid);
+          if (io.sockets.adapter.rooms[uid]) socket.leave(uid);
         }
 
         if (authenticated && game) {
@@ -730,9 +735,12 @@ module.exports.socketRoutes = () => {
           selectChancellorVoteOnVeto(passport, game, data);
         }
       });
-      socket.on("getModInfo", (count) => {
+      socket.on("getModActions", (request, callback) => {
+        if (authenticated && (isAEM || isTrial)) sendModActionPage(socket, request, callback);
+      });
+      socket.on("getModInfo", (_count, callback) => {
         if (authenticated && (isAEM || isTrial)) {
-          sendModInfo(games, socket, count, isTrial, isAEM);
+          sendModInfo(games, socket, callback);
         }
       });
       socket.on("subscribeModChat", (uid) => {
@@ -754,7 +762,9 @@ module.exports.socketRoutes = () => {
               // Only username/staffRole are needed. Without the projection + lean this hydrated every
               // past/present staff account in full (~540 docs incl. game/IP history, ~16MB) on each click,
               // stalling the single web process for every player.
-              Account.find({ staffRole: { $exists: true, $nin: ["veteran", ""] } }, "username staffRole", { lean: true })
+              Account.find({ staffRole: { $exists: true, $nin: ["veteran", ""] } }, "username staffRole", {
+                lean: true,
+              })
                 .then((accounts) => {
                   // Block the peek when a seated player is AEM staff (a non-veteran staffRole): a mod
                   // shouldn't read the mod chat of a game staff are playing in. Expression body on
